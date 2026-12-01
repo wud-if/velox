@@ -15,11 +15,18 @@
  */
 
 #include "velox/type/tz/TimeZoneMap.h"
+#include "velox/type/tz/TimeZoneLinks.h"
 
 #include <boost/algorithm/string.hpp>
 #include <fmt/core.h>
+
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
+
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/testutil/TestValue.h"
@@ -102,6 +109,16 @@ const TTimeZoneDatabase& getTimeZoneDatabase() {
   return timeZoneDatabase;
 }
 
+// Aliases shipped by distro tzdata beyond the IANA links. TimeZoneLinks.cpp
+// is generated and must stay generator-owned, so these live here.
+const std::vector<std::pair<std::string, std::string>>&
+supplementalZoneLinks() {
+  static const std::vector<std::pair<std::string, std::string>> kLinks = {
+      {"Asia/Beijing", "Asia/Shanghai"},
+  };
+  return kLinks;
+}
+
 // Reverses the vector of pairs into a map key'ed by the timezone name for
 // reverse look ups.
 TTimeZoneIndex buildTimeZoneIndex(const TTimeZoneDatabase& tzDatabase) {
@@ -115,6 +132,24 @@ TTimeZoneIndex buildTimeZoneIndex(const TTimeZoneDatabase& tzDatabase) {
           tzDatabase[i].get());
     }
   }
+
+  // Register the alias links (e.g. "PRC", "Asia/Chongqing") against their
+  // canonical zones so locateZone — and with it QueryConfig::validateConfig
+  // — accepts them. Previously the link table was only consulted by the
+  // date formatter's zone-name parsing. The generated links come from the
+  // IANA backward file; supplementalLinks() carries the extra names distro
+  // tzdata ships beyond IANA (kept out of the generated file so
+  // regeneration never drops them).
+  auto registerLinks = [&](const auto& links) {
+    for (const auto& [alias, canonical] : links) {
+      auto it = reversed.find(boost::algorithm::to_lower_copy(canonical));
+      if (it != reversed.end()) {
+        reversed.emplace(boost::algorithm::to_lower_copy(alias), it->second);
+      }
+    }
+  };
+  registerLinks(getTimeZoneLinks());
+  registerLinks(supplementalZoneLinks());
 
   // Add aliases to UTC.
   reversed.emplace("+00:00", tzDatabase.front().get());
