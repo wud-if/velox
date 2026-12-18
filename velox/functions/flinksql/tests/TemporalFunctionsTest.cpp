@@ -124,6 +124,71 @@ class FlinkDateFromInstantTest : public functions::test::FunctionBaseTest {
   }
 };
 
+// LTZ <-> VARCHAR with the session timezone, independent of the adjust flag
+// (the planner routes CAST(TIMESTAMP_LTZ AS VARCHAR) and CAST(VARCHAR AS
+// TIMESTAMP_LTZ) here). Flink 1.19 reference values under Asia/Shanghai:
+// the instant 1970-01-01T00:00:00Z formats as "1970-01-01 08:00:00.000",
+// and parsing "1970-01-01 08:00:00" yields the instant at epoch zero.
+class FlinkLtzStringCastTest : public functions::test::FunctionBaseTest {
+ protected:
+  static void SetUpTestCase() {
+    parse::registerTypeResolver();
+    flinksql::registerTemporalFunctions("");
+    memory::MemoryManager::testingSetInstance({});
+  }
+
+  std::string ltzToString(Timestamp instant) {
+    auto result = this->template evaluate<SimpleVector<StringView>>(
+        "ltz_to_string(c0)",
+        makeRowVector({makeFlatVector<Timestamp>({instant})}));
+    return result->valueAt(0).str();
+  }
+
+  Timestamp stringToLtz(const std::string& text) {
+    auto result = this->template evaluate<SimpleVector<Timestamp>>(
+        "string_to_ltz(c0)",
+        makeRowVector({makeFlatVector<StringView>({StringView(text)})}));
+    return result->valueAt(0);
+  }
+};
+
+TEST_F(FlinkLtzStringCastTest, ltzToStringSessionTimezone) {
+  setTimezone("Asia/Shanghai");
+  ASSERT_EQ("1970-01-01 08:00:00.000", ltzToString(Timestamp{0, 0}));
+  setTimezone("America/Los_Angeles");
+  ASSERT_EQ("1969-12-31 16:00:00.000", ltzToString(Timestamp{0, 0}));
+}
+
+TEST_F(FlinkLtzStringCastTest, stringToLtzSessionTimezone) {
+  setTimezone("Asia/Shanghai");
+  ASSERT_TRUE((Timestamp{0, 0}) == (stringToLtz("1970-01-01 08:00:00")));
+  ASSERT_TRUE((Timestamp{0, 0}) == (stringToLtz("1970-01-01 08:00:00.000")));
+}
+
+TEST_F(FlinkLtzStringCastTest, stringToLtzKeepsExplicitOffset) {
+  setTimezone("Asia/Shanghai");
+  // A string carrying its own offset is not re-interpreted.
+  ASSERT_TRUE((Timestamp{0, 0}) == (stringToLtz("1970-01-01 00:00:00Z")));
+  ASSERT_TRUE((Timestamp{0, 0}) == (stringToLtz("1970-01-01 08:00:00+08:00")));
+}
+
+TEST_F(FlinkLtzStringCastTest, bothDirectionsIgnoreAdjustFlag) {
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  const auto offString = ltzToString(Timestamp{0, 0});
+  const auto offInstant = stringToLtz("1970-01-01 08:00:00");
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+  });
+  ASSERT_EQ("1970-01-01 08:00:00.000", offString);
+  ASSERT_EQ(offString, ltzToString(Timestamp{0, 0}));
+  ASSERT_TRUE((Timestamp{0, 0}) == (offInstant));
+  ASSERT_TRUE(offInstant == stringToLtz("1970-01-01 08:00:00"));
+}
+
 TEST_F(FlinkDateFromInstantTest, sessionTimezoneDate) {
   setTimezone("Asia/Shanghai");
   // 2024-03-14T20:15:30Z is already 2024-03-15 04:15:30 in Shanghai.

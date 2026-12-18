@@ -305,12 +305,11 @@ uint32_t FileSystemDataSink::appendWriter(const FsWriterId& id) {
       writerParameters.writeDirectory(), writerParameters.writeFileName());
   auto writerPool = createWriterPool(id);
   auto sinkPool = createSinkPool(writerPool);
-  writerInfo_.emplace_back(
-      std::make_shared<FsWriterInfo>(
-          std::move(writerParameters),
-          std::move(writerPool),
-          std::move(sinkPool),
-          std::time(nullptr)));
+  writerInfo_.emplace_back(std::make_shared<FsWriterInfo>(
+      std::move(writerParameters),
+      std::move(writerPool),
+      std::move(sinkPool),
+      std::time(nullptr)));
   ioStats_.emplace_back(std::make_shared<io::IoStatistics>());
   // setMemoryReclaimers(writerInfo_.back().get(), ioStats_.back().get());
   auto writer =
@@ -968,17 +967,26 @@ const int64_t FileSystemDataSink::extractTimestampFromPartitionName(
                 status.message());
           });
 
-  // When enabled, interpret the extracted pattern in session timezone before
-  // converting to UTC epoch seconds for watermark comparison.
-  const tz::TimeZone* sessionTimeZone = nullptr;
-  if (queryCtx_->adjustTimestampToTimezone() &&
-      !queryCtx_->sessionTimezone().empty()) {
-    sessionTimeZone = tz::locateZone(queryCtx_->sessionTimezone());
+  // The extracted pattern is a wall clock; resolve it against the partition
+  // commit time zone (sink.partition-commit.watermark-time-zone, Flink's
+  // sink.partition-commit.watermark-time-zone) before comparing with the
+  // watermark. This zone is deliberately independent of
+  // adjust_timestamp_to_session_timezone: that presto flag governs the
+  // wall-as-UTC storage convention of the no-timezone TIMESTAMP, while a
+  // partition-time trigger always needs a zone to turn the partition's wall
+  // clock into an instant. Falls back to the session timezone, then UTC.
+  const auto commitZoneName =
+      writeConfig_->getPartitionCommitWatermarkTimeZone();
+  const tz::TimeZone* commitTimeZone = nullptr;
+  if (!commitZoneName.empty()) {
+    commitTimeZone = tz::locateZone(commitZoneName);
+  } else if (!queryCtx_->sessionTimezone().empty()) {
+    commitTimeZone = tz::locateZone(queryCtx_->sessionTimezone());
   }
-  if (sessionTimeZone != nullptr) {
+  if (commitTimeZone != nullptr) {
     timestamp = util::fromParsedTimestampWithTimeZone(
         util::ParsedTimestampWithTimeZone{timestamp, nullptr, std::nullopt},
-        sessionTimeZone);
+        commitTimeZone);
   }
 
   return timestamp.getSeconds();

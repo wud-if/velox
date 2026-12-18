@@ -75,6 +75,7 @@ TEST_F(FileSystemConnectorTest, testWriteConfigDefaults) {
   ASSERT_EQ(writeConfig->getPartitionCommitPolicy(), "metastore");
   ASSERT_EQ(writeConfig->getPartitionCommitDelayMillis(), 60'000);
   ASSERT_EQ(writeConfig->getPartitionTimeExtractPattern(), "");
+  ASSERT_EQ(writeConfig->getPartitionCommitWatermarkTimeZone(), "");
   ASSERT_EQ(
       writeConfig->getFileCompressionType(), common::CompressionKind_NONE);
   ASSERT_EQ(
@@ -93,6 +94,8 @@ TEST_F(FileSystemConnectorTest, testWriteConfigValues) {
       {FileSystemWriteConfig::kPartitionCommitPolicy, "success-file"},
       {FileSystemWriteConfig::kPartitionCommitDelay, "3 sec"},
       {FileSystemWriteConfig::kPartitionTimeExtractPattern, "$dt $hour:00:00"},
+      {FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone,
+       "Asia/Shanghai"},
       {FileSystemWriteConfig::kFlushOnWrite, "true"},
       {FileSystemWriteConfig::kParquetCompressionCodec, "snappy"},
       {FileSystemWriteConfig::kZstdCompressionLevel, "7"},
@@ -106,6 +109,8 @@ TEST_F(FileSystemConnectorTest, testWriteConfigValues) {
   ASSERT_EQ(writeConfig->getPartitionCommitPolicy(), "success-file");
   ASSERT_EQ(writeConfig->getPartitionCommitDelayMillis(), 3'000);
   ASSERT_EQ(writeConfig->getPartitionTimeExtractPattern(), "$dt $hour:00:00");
+  ASSERT_EQ(
+      writeConfig->getPartitionCommitWatermarkTimeZone(), "Asia/Shanghai");
   ASSERT_TRUE(writeConfig->flushOnWrite());
   ASSERT_EQ(writeConfig->getZstdCompressionLevel(), 7);
   ASSERT_EQ(
@@ -767,6 +772,106 @@ TEST_F(FileSystemConnectorTest, testPartitionTimeCommitWaitsForWatermark) {
         writerParams.targetDirectory() + "/" + writerParams.targetFileName();
     ASSERT_TRUE(fs->exists(targetFilePath));
     fs->remove(targetFilePath);
+  }
+}
+
+// A partition-time trigger resolves the partition's wall clock against
+// sink.partition-commit.watermark-time-zone, independent of
+// adjust_timestamp_to_session_timezone. Under Asia/Shanghai the partition
+// dt=2025-07-11/hm=14 denotes 06:00Z, so a watermark just past 06:00Z must
+// commit it — not 14:00Z, which is what a UTC (or adjust-gated-off)
+// interpretation would wait for.
+TEST_F(FileSystemConnectorTest, testPartitionTimeCommitUsesCommitTimeZone) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:00:00";
+  tableParams[FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone] =
+      "Asia/Shanghai";
+  // The flag is off, as the Flink preset now runs it.
+  auto queryCtx = createQueryCtx("Asia/Shanghai", false);
+  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+      inputType,
+      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+      queryCtx.get(),
+      CommitStrategy::kNoCommit);
+  FileSystemDataSink* fsDataSink =
+      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+  ASSERT_TRUE(fsDataSink != nullptr);
+
+  fsDataSink->appendData(createInputRow());
+  const std::vector<std::shared_ptr<FsWriterInfo>> writerInfos =
+      fsDataSink->getWriteInfos();
+  ASSERT_EQ(writerInfos.size(), 2);
+
+  // Just before 06:00Z (= 14:00 Shanghai): not ready.
+  fsDataSink->setWatermark(1'752'213'600'000L - 1);
+  fsDataSink->snapshot(0);
+  std::vector<std::string> committed = fsDataSink->commit(0);
+  ASSERT_TRUE(committed.empty());
+  ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 2);
+
+  // Just past 06:00Z: hm=14 is ready — eight hours before the UTC reading.
+  fsDataSink->setWatermark(1'752'213'600'000L);
+  committed = fsDataSink->commit(1);
+  ASSERT_EQ(committed.size(), 1);
+  ASSERT_EQ(committed[0], "dt=2025-07-11/hm=14");
+  ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 1);
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+  for (const auto& writerInfo : writerInfos) {
+    const auto writerParams = writerInfo->writerParameters;
+    const std::string targetFilePath =
+        writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+    if (fs->exists(targetFilePath)) {
+      fs->remove(targetFilePath);
+    }
+  }
+}
+
+// Without an explicit commit time zone the trigger falls back to the session
+// timezone, still regardless of the adjust flag.
+TEST_F(FileSystemConnectorTest, testPartitionTimeCommitFallsBackToSessionZone) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:00:00";
+  for (const bool adjust : {false, true}) {
+    auto queryCtx = createQueryCtx("Asia/Shanghai", adjust);
+    std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+        inputType,
+        createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+        queryCtx.get(),
+        CommitStrategy::kNoCommit);
+    FileSystemDataSink* fsDataSink =
+        reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+    ASSERT_TRUE(fsDataSink != nullptr);
+    fsDataSink->appendData(createInputRow());
+    fsDataSink->setWatermark(1'752'213'600'000L);
+    fsDataSink->snapshot(0);
+    const std::vector<std::string> committed = fsDataSink->commit(0);
+    // Same partition both rounds; the second round writes a fresh file.
+    ASSERT_EQ(committed.size(), 1) << "adjust=" << adjust;
+    ASSERT_EQ(committed[0], "dt=2025-07-11/hm=14") << "adjust=" << adjust;
+    auto fs =
+        filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+    for (const auto& writerInfo : fsDataSink->getWriteInfos()) {
+      const auto writerParams = writerInfo->writerParameters;
+      const std::string targetFilePath =
+          writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+      if (fs->exists(targetFilePath)) {
+        fs->remove(targetFilePath);
+      }
+    }
   }
 }
 
